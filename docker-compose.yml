@@ -12,6 +12,13 @@ services:
       DATA_DIR: /data
       LOCK_DB_PATH: /data/locks.db
       SAMPLE_FILE: /data/sample.bin
+      # Trial-write coalescing: wait up to 30 ms per batch, each trial <= 4 KiB.
+      WRITE_BATCH_WAIT_MS: "30"
+      MAX_TRIAL_WRITE_LENGTH: "4096"
+      # Independent physical-write audit trail (one JSON line per file write).
+      WRITE_AUDIT_LOG: /data/file_writes.log
+      # Drill-only fault injection, e.g. "100:200" fails writes touching that span.
+      FAIL_WRITE_RANGES: ""
     volumes:
       - lockdata:/data
     # No auto-restart: restarts are exercised explicitly via

@@ -82,15 +82,32 @@ CREATE TABLE IF NOT EXISTS write_attempts (
     length     INTEGER NOT NULL,
     success    INTEGER NOT NULL,
     reason     TEXT,
+    batch_id   TEXT,
     created_at REAL NOT NULL
 );
 """
+
+# Lightweight migrations for databases created by older revisions.
+MIGRATIONS = (
+    (
+        "batch_id",
+        "ALTER TABLE write_attempts ADD COLUMN batch_id TEXT",
+    ),
+)
+
+
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
 def init_db() -> None:
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        existing = _column_names(conn, "write_attempts")
+        for column, ddl in MIGRATIONS:
+            if column not in existing:
+                conn.execute(ddl)
 
 
 # ---------------------------------------------------------------------------
@@ -157,3 +174,36 @@ def sweep_expired(conn: sqlite3.Connection, now: float | None = None) -> int:
         (now,),
     )
     return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# Durable coalescing counters (stored in meta so they survive restarts)
+# ---------------------------------------------------------------------------
+
+COUNTER_KEYS = (
+    "trial_requests",       # all trial writes accepted for validation
+    "file_writes",          # physical fh.write() calls on the sample file
+    "coalesced_requests",   # trial writes merged into a group with another one
+    "write_failures",       # trial writes whose physical write failed
+    "stale_refusals",       # refused at flush time because the lock had gone
+)
+
+
+def bump_counter(conn: sqlite3.Connection, key: str, delta: int = 1) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?",
+        (key, str(delta), delta),
+    )
+
+
+def read_counters(conn: sqlite3.Connection) -> dict[str, int]:
+    raw = {
+        row["key"]: row["value"]
+        for row in conn.execute(
+            f"SELECT key, value FROM meta WHERE key IN "
+            f"({','.join('?' * len(COUNTER_KEYS))})",
+            COUNTER_KEYS,
+        ).fetchall()
+    }
+    return {key: int(raw.get(key, 0)) for key in COUNTER_KEYS}

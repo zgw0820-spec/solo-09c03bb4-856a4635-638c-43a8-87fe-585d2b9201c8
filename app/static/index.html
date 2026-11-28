@@ -54,10 +54,21 @@
 <body>
 <header>
   <h1>印厂拼版工位 · NFSv4 字节区间锁演练</h1>
-  <p>独占区间锁 · SQLite 持久化 · 重启宽限期重领 · 仅有效锁覆盖区间可试写</p>
+  <p>独占区间锁 · SQLite 持久化 · 重启宽限期重领 · 仅有效锁覆盖区间可试写 · 相邻试写 30ms 凑批合写</p>
 </header>
 <main>
   <div id="grace" class="grace off">加载中…</div>
+
+  <section class="card" id="batchcard">
+    <div class="toolbar">
+      <h2 style="margin:0">凑批合写统计</h2>
+      <span class="muted" id="batchmeta"></span>
+    </div>
+    <table>
+      <thead><tr><th>试写请求</th><th>物理文件写入</th><th>被合写请求</th><th>合写省下的写入次数</th><th>写失败</th><th>换锁/释放拒绝</th></tr></thead>
+      <tbody><tr id="batchstats"><td colspan="6" class="muted">加载中…</td></tr></tbody>
+    </table>
+  </section>
 
   <section class="grid">
     <div class="card">
@@ -86,13 +97,13 @@
       </form>
     </div>
     <div class="card">
-      <h2>④ 试写区间（须被本工位有效锁覆盖）</h2>
+      <h2>④ 试写区间（须被本工位有效锁覆盖，单笔 ≤ 4 KiB）</h2>
       <form id="writeForm">
         <label>工位 ID station_id<input name="station_id" value="station-A" required></label>
         <label>起始字节 start<input name="start" type="number" min="0" value="0" required></label>
-        <label>长度 length（字节）<input name="length" type="number" min="1" value="64" required></label>
+        <label>长度 length（字节，≤4096）<input name="length" type="number" min="1" max="4096" value="64" required></label>
         <label>写入标记 pattern（可选）<input name="pattern" value="A" maxlength="32"></label>
-        <button type="submit">试写（trial write）</button>
+        <button type="submit">试写（凑批，最多等 30ms）</button>
       </form>
     </div>
   </section>
@@ -113,8 +124,8 @@
   <section class="card">
     <h2>最近试写记录</h2>
     <table>
-      <thead><tr><th>#</th><th>工位</th><th>区间</th><th>结果</th><th>说明</th></tr></thead>
-      <tbody id="attempts"><tr><td colspan="5" class="muted">暂无记录</td></tr></tbody>
+      <thead><tr><th>#</th><th>工位</th><th>区间</th><th>批次 / 锁</th><th>结果</th><th>说明</th></tr></thead>
+      <tbody id="attempts"><tr><td colspan="6" class="muted">暂无记录</td></tr></tbody>
     </table>
   </section>
 </main>
@@ -156,6 +167,18 @@ async function refresh() {
   }
   $("#fileinfo").textContent = `样例文件 ${st.sample_file.path} · ${st.sample_file.size} 字节`;
 
+  const b = st.batching;
+  $("#batchmeta").textContent =
+    `窗口 ${b.wait_ms}ms · 单笔上限 ${b.max_trial_write_length}B · 当前排队 ${b.queued} · 最近批次 ${b.last_batch_id || "—"}`;
+  const c = b.counters;
+  $("#batchstats").innerHTML = `
+    <td>${c.trial_requests}</td>
+    <td><strong>${c.file_writes}</strong></td>
+    <td>${c.coalesced_requests}</td>
+    <td class="ok">${c.saved_file_writes}</td>
+    <td class="${c.write_failures ? "fail" : ""}">${c.write_failures}</td>
+    <td class="${c.stale_refusals ? "fail" : ""}">${c.stale_refusals}</td>`;
+
   $("#locks").innerHTML = st.locks.length ? st.locks.map(l => `
     <tr>
       <td>#${l.id}</td>
@@ -174,9 +197,10 @@ async function refresh() {
     <tr>
       <td>${a.id}</td><td><code>${esc(a.station_id)}</code></td>
       <td>[${a.start}, ${a.start + a.length})</td>
-      <td class="${a.success ? "ok" : "fail"}">${a.success ? "成功" : "拒绝"}</td>
+      <td>${a.batch_id ? `<code>${esc(a.batch_id)}</code>` : "—"}${a.lock_id ? ` / #${a.lock_id}` : ""}</td>
+      <td class="${a.success ? "ok" : "fail"}">${a.success ? "成功" : "拒绝/失败"}</td>
       <td>${esc(a.reason || "")}</td>
-    </tr>`).join("") : '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+    </tr>`).join("") : '<tr><td colspan="6" class="muted">暂无记录</td></tr>';
 }
 
 window.quick = async (action, lockId) => {
@@ -194,7 +218,9 @@ function bind(formId, path, build) {
     const fd = new FormData(e.target);
     try {
       const data = await api(path, build(fd));
-      toast(formId === "#writeForm" ? `试写成功：写入 ${data.bytes_written} 字节（锁 #${data.lock_id}）` : `操作成功：锁 #${data.id} 状态 ${data.status}`);
+      toast(formId === "#writeForm"
+        ? `试写成功：写入 ${data.bytes_written} 字节（锁 #${data.lock_id}，批次 ${data.batch_id || "—"}）`
+        : `操作成功：锁 #${data.id} 状态 ${data.status}`);
       refresh();
     } catch (_) {}
   });

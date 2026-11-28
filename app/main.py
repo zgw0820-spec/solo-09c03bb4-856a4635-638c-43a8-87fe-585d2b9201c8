@@ -3,7 +3,17 @@
 Scenario (printing-shop imposition stations):
   * stations acquire / release / reclaim byte-range locks on one sample file;
   * a trial write is allowed only when a *valid* lock held by that station
-    fully covers the requested byte range;
+    fully covers the requested byte range; each trial write is <= 4 KiB;
+  * accepted trial writes wait up to 30 ms in an in-memory batch while no
+    database lock is held, so stations keep acquiring/releasing locks;
+  * within a batch, head-to-tail non-overlapping writes under the same lock
+    are coalesced into one physical file write; overlapping writes stay
+    separate and are emitted in acceptance order;
+  * before flush, every request is re-checked against the exact lock row it
+    was accepted under: if that lock was released (even when the station
+    re-locked the same range), the old request is refused with 409;
+  * a physical write failure fails every request sharing that coalesced
+    write and leaves no success audit row for any of them;
   * after a service restart, previously held locks enter a grace period and
     can only be reclaimed by their original station; fresh applications are
     refused while the period is active;
@@ -25,6 +35,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import database as db
+from . import batcher as batch_mod
+from .batcher import BatchWriter, TrialItem, build_payload, plan_groups
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -35,6 +47,17 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 SAMPLE_FILE = os.environ.get("SAMPLE_FILE", os.path.join(DATA_DIR, "sample.bin"))
 SAMPLE_FILE_SIZE = int(os.environ.get("SAMPLE_FILE_SIZE", "1048576"))  # 1 MiB
 MAX_LOCK_LENGTH = int(os.environ.get("MAX_LOCK_LENGTH", str(SAMPLE_FILE_SIZE)))
+
+# Trial writes larger than this are refused (requirement: <= 4 KiB each).
+MAX_TRIAL_WRITE_LENGTH = int(
+    os.environ.get("MAX_TRIAL_WRITE_LENGTH", str(batch_mod.MAX_TRIAL_WRITE_LENGTH))
+)
+# How long the batcher waits to gather a batch before flushing (<= 30 ms).
+BATCH_WAIT_SECONDS = float(
+    os.environ.get("WRITE_BATCH_WAIT_MS", str(int(batch_mod.BATCH_WAIT_SECONDS * 1000)))
+) / 1000.0
+# A request should never wait materially longer than the batching window.
+FLUSH_TIMEOUT_SECONDS = float(os.environ.get("WRITE_FLUSH_TIMEOUT_SECONDS", "5"))
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
@@ -123,6 +146,9 @@ def _state_payload(conn) -> dict:
             "SELECT * FROM write_attempts ORDER BY id DESC LIMIT 20"
         ).fetchall()
     ]
+    counters = db.read_counters(conn)
+    requests_total = counters["trial_requests"]
+    file_writes_total = counters["file_writes"]
     return {
         "now": now,
         "grace": {
@@ -133,6 +159,17 @@ def _state_payload(conn) -> dict:
             "reclaimable": db.reclaimable_count(conn),
         },
         "sample_file": {"path": SAMPLE_FILE, "size": SAMPLE_FILE_SIZE},
+        "batching": {
+            "enabled": True,
+            "wait_ms": int(BATCH_WAIT_SECONDS * 1000),
+            "max_trial_write_length": MAX_TRIAL_WRITE_LENGTH,
+            "queued": writer.queue_depth,
+            "last_batch_id": writer.last_batch_id,
+            "counters": {
+                **counters,
+                "saved_file_writes": max(0, requests_total - file_writes_total),
+            },
+        },
         "locks": locks,
         "recent_write_attempts": attempts,
     }
@@ -150,8 +187,191 @@ def _ensure_sample_file() -> None:
 # Application
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Imposition Range-Lock Drill", version="1.0.0")
+app = FastAPI(title="Imposition Range-Lock Drill", version="1.1.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _record_attempt(
+    conn,
+    *,
+    lock_id: int | None,
+    station_id: str,
+    start: int,
+    length: int,
+    success: bool,
+    reason: str,
+    now: float,
+    batch_id: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO write_attempts(lock_id, station_id, start, length, success, "
+        "reason, batch_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        (lock_id, station_id, start, length, 1 if success else 0, reason, batch_id, now),
+    )
+
+
+def _persist_refusal(
+    *,
+    station_id: str,
+    start: int,
+    length: int,
+    reason: str,
+) -> None:
+    """Audit + count a refused trial write in its own committed transaction.
+
+    Raising HTTPException inside a transaction would roll the audit row back,
+    so refusals must be persisted independently before the exception leaves.
+    """
+    now = time.time()
+    with db.transaction() as conn:
+        _record_attempt(
+            conn,
+            lock_id=None,
+            station_id=station_id,
+            start=start,
+            length=length,
+            success=False,
+            reason=reason,
+            now=now,
+        )
+        db.bump_counter(conn, "trial_requests")
+
+
+def _flush_batch(items: list[TrialItem], batch_id: str) -> None:
+    """Re-validate locks, coalesce contiguous writes, persist audit rows.
+
+    Runs on the batcher thread.  No lock is held while items wait; here we
+    take the serialized write transaction only for the short validation +
+    audit work, and open the sample file for the physical writes.
+    """
+    now = time.time()
+    # Phase 1: re-validate every request against the *same* lock row that
+    # covered it at acceptance time.  If that lock was released (even if the
+    # station meanwhile acquired a new lock over the same range), the old
+    # request is refused.
+    valid: list[TrialItem] = []
+    with db.transaction() as conn:
+        db.sweep_expired(conn, now)
+        for it in items:
+            row = conn.execute(
+                "SELECT * FROM locks WHERE id = ?", (it.lock_id,)
+            ).fetchone()
+            if (
+                row is None
+                or row["status"] != "held"
+                or row["station_id"] != it.station_id
+                or row["start"] > it.start
+                or row["start"] + row["length"] < it.start + it.length
+            ):
+                reason = (
+                    f"lock #{it.lock_id} was released before the batch flush; "
+                    "the trial write is refused even if the station re-locked "
+                    "the same range"
+                )
+                _record_attempt(
+                    conn,
+                    lock_id=None,
+                    station_id=it.station_id,
+                    start=it.start,
+                    length=it.length,
+                    success=False,
+                    reason=reason,
+                    now=now,
+                    batch_id=batch_id,
+                )
+                db.bump_counter(conn, "stale_refusals")
+                it.outcome = {"status": 409, "body": {"success": False, "detail": reason}}
+                continue
+            valid.append(it)
+
+        groups = plan_groups(valid)
+
+        # Phase 2: physical writes.  A failure fails every member request of
+        # that group and leaves no success record for them.
+        results: dict[int, tuple[bool, str]] = {}
+        coalesced_members = 0
+        failed_groups = 0
+        try:
+            with open(SAMPLE_FILE, "r+b") as fh:
+                for g in groups:
+                    try:
+                        batch_mod.emit_group(fh, g, batch_id)
+                    except OSError as exc:
+                        failed_groups += 1
+                        for m in g.members:
+                            results[m.seq] = (
+                                False,
+                                f"coalesced file write failed: {exc}; "
+                                f"all {len(g.members)} request(s) in this "
+                                "write were rolled back",
+                            )
+                        continue
+                    merged = len(g.members) > 1
+                    if merged:
+                        coalesced_members += len(g.members)
+                    for m in g.members:
+                        results[m.seq] = (
+                            True,
+                            (
+                                f"merged into 1 file write of {g.length} B over "
+                                f"[{g.start}, {g.end}) under lock #{g.lock_id} "
+                                f"with {len(g.members) - 1} neighbour write(s)"
+                                if merged
+                                else f"written under lock #{g.lock_id}"
+                            ),
+                        )
+        except OSError as exc:
+            # The file itself could not be opened: every valid request fails.
+            failed_groups += len(groups)
+            for g in groups:
+                for m in g.members:
+                    results[m.seq] = (
+                        False,
+                        f"sample file unavailable ({exc}); no write performed",
+                    )
+
+        # Phase 3: one audit row per request + durable counters, in one txn.
+        for it in valid:
+            ok, reason = results[it.seq]
+            _record_attempt(
+                conn,
+                lock_id=it.lock_id if ok else None,
+                station_id=it.station_id,
+                start=it.start,
+                length=it.length,
+                success=ok,
+                reason=reason,
+                now=now,
+                batch_id=batch_id,
+            )
+            if not ok:
+                db.bump_counter(conn, "write_failures")
+        physical_writes = len(groups) - failed_groups
+        if physical_writes:
+            db.bump_counter(conn, "file_writes", physical_writes)
+        if coalesced_members:
+            db.bump_counter(conn, "coalesced_requests", coalesced_members)
+
+    for it in items:
+        if it.outcome is None:
+            ok, reason = results[it.seq]
+            it.outcome = {
+                "status": 200 if ok else 500,
+                "body": {
+                    "success": ok,
+                    "lock_id": it.lock_id,
+                    "station_id": it.station_id,
+                    "start": it.start,
+                    "length": it.length,
+                    "bytes_written": it.length if ok else 0,
+                    "batch_id": batch_id,
+                    "reason": reason,
+                },
+            }
+        it.event.set()
+
+
+writer = BatchWriter(_flush_batch, wait_seconds=BATCH_WAIT_SECONDS)
 
 
 @app.on_event("startup")
@@ -177,6 +397,12 @@ def on_startup() -> None:
         else:
             # Nothing to wait for: applications stay open.
             conn.execute("DELETE FROM meta WHERE key = 'grace_deadline'")
+    writer.start()
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    writer.close()
 
 
 @app.get("/")
@@ -318,8 +544,24 @@ def release_lock(lock_id: int, req: ReclaimRequest):
 
 @app.post("/api/write")
 def trial_write(req: WriteRequest):
-    """Attempt to write a byte span; succeeds only under a covering valid lock."""
+    """Accept a trial write into a short coalescing batch.
+
+    Validation at acceptance time mirrors the flush-time check: the station
+    must hold a valid lock fully covering the range.  The request then waits
+    at most ``WRITE_BATCH_WAIT_MS`` (30 ms) for neighbouring writes to join;
+    contiguous same-lock non-overlapping writes become one physical file
+    write.  Each request still gets its own per-request response and audit
+    row.
+    """
     _validate_range(req.start, req.length)
+    if req.length > MAX_TRIAL_WRITE_LENGTH:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"trial write length {req.length} exceeds the "
+                f"{MAX_TRIAL_WRITE_LENGTH}-byte (4 KiB) batching limit"
+            ),
+        )
     now = time.time()
     with db.transaction() as conn:
         db.sweep_expired(conn, now)
@@ -333,39 +575,46 @@ def trial_write(req: WriteRequest):
                 f"station '{req.station_id}' holds no valid lock covering "
                 f"[{req.start}, {req.start + req.length}); write refused"
             )
-            conn.execute(
-                "INSERT INTO write_attempts(lock_id, station_id, start, length, "
-                "success, reason, created_at) VALUES(NULL, ?, ?, ?, 0, ?, ?)",
-                (req.station_id, req.start, req.length, reason, now),
+        else:
+            payload = build_payload(req.length, req.pattern, req.station_id)
+            item = writer.submit(
+                {
+                    "station_id": req.station_id,
+                    "start": req.start,
+                    "length": req.length,
+                    "pattern": req.pattern,
+                    "lock_id": row["id"],
+                    "payload": payload,
+                }
             )
-            raise HTTPException(status_code=403, detail=reason)
+            db.bump_counter(conn, "trial_requests")
+            lock_id = row["id"]
+    if row is None:
+        # Separate committed transaction: the HTTPException below must not
+        # roll the audit row and its counter back.
+        _persist_refusal(
+            station_id=req.station_id,
+            start=req.start,
+            length=req.length,
+            reason=reason,
+        )
+        raise HTTPException(status_code=403, detail=reason)
 
-        pattern = (req.pattern or req.station_id)
-        filler = pattern.encode("utf-8", errors="replace")[:32] or b"X"
-        payload = (filler * ((req.length // len(filler)) + 1))[: req.length]
-        with open(SAMPLE_FILE, "r+b") as fh:
-            fh.seek(req.start)
-            fh.write(payload)
-        conn.execute(
-            "INSERT INTO write_attempts(lock_id, station_id, start, length, "
-            "success, reason, created_at) VALUES(?, ?, ?, ?, 1, ?, ?)",
-            (
-                row["id"],
-                req.station_id,
-                req.start,
-                req.length,
-                f"written under lock #{row['id']}",
-                now,
-            ),
+    # Wait for the batcher (<= one batching window away).  Locks remain
+    # releasable while we wait: nothing is held here.
+    if not item.event.wait(timeout=FLUSH_TIMEOUT_SECONDS):
+        raise HTTPException(
+            status_code=504,
+            detail="batch flush timed out; the request may still be flushed",
         )
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "lock_id": row["id"],
-                "station_id": req.station_id,
-                "start": req.start,
-                "length": req.length,
-                "bytes_written": req.length,
-            },
+    outcome = item.outcome or {
+        "status": 500,
+        "body": {"success": False, "detail": "batch flush produced no result"},
+    }
+    if outcome["status"] != 200:
+        raise HTTPException(
+            status_code=outcome["status"], detail=outcome["body"].get("detail", "flush failed")
         )
+    body = dict(outcome["body"])
+    body.setdefault("lock_id", lock_id)
+    return JSONResponse(status_code=200, content=body)

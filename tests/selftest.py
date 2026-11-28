@@ -3,7 +3,9 @@
 Two suites:
   A) in-process FastAPI TestClient: validation, overlap, write-coverage,
      simulated restart (startup hook re-run against the same SQLite file),
-     wrong-station reclaim and early grace opening;
+     wrong-station reclaim and early grace opening; plus the coalescing
+     batcher (contiguous merge, overlapping writes, stale-lock refusal,
+     failure injection, 4 KiB cap) and its pure grouping algorithm;
   B) real uvicorn subprocess restarts on a persistent data directory:
      restart persistence, double restart inside the grace period, grace
      expiry, late-reclaim refusal and range reallocation.
@@ -17,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -155,6 +158,308 @@ def suite_in_process() -> None:
 
         r = c.post("/api/write", json={"station_id": "A", "start": 0, "length": 16})
         check("reclaimed lock permits writes again", r.status_code == 200, r.text)
+
+
+# ---------------------------------------------------------------------------
+# Suite A2: coalescing batcher (in-process)
+# ---------------------------------------------------------------------------
+
+def _item(seq, start, length, lock_id=1, station="A", pattern="A"):
+    from app.batcher import TrialItem, build_payload
+
+    return TrialItem(
+        seq=seq,
+        station_id=station,
+        start=start,
+        length=length,
+        pattern=pattern,
+        lock_id=lock_id,
+        payload=build_payload(length, pattern, station),
+        enqueued_at=time.time(),
+    )
+
+
+def suite_grouping_algorithm() -> None:
+    print("== Suite A2: pure grouping algorithm ==")
+    from app.batcher import group_for_lock
+
+    # Three tail-adjacent non-overlapping writes -> one physical write.
+    g = group_for_lock([_item(1, 0, 10), _item(2, 10, 10), _item(3, 20, 10)])
+    check("three adjacent writes coalesce into one group", len(g) == 1, str([(x.start, x.end) for x in g]))
+    check("merged group spans [0,30)", g and g[0].start == 0 and g[0].end == 30)
+
+    # A gap splits into two groups.
+    g = group_for_lock([_item(1, 0, 10), _item(2, 20, 10)])
+    check("detached writes stay in separate groups", len(g) == 2)
+
+    # Overlapping writes never merge: two physical writes, acceptance order.
+    g = group_for_lock([_item(1, 0, 20), _item(2, 10, 20)])
+    check("overlapping writes are separate groups", len(g) == 2)
+    check("overlap groups keep acceptance order", g[0].members[0].seq == 1 and g[1].members[0].seq == 2)
+
+    # Head-adjacent attaches to the front; an overlapping third write splits.
+    g = group_for_lock([_item(1, 10, 10), _item(2, 0, 10), _item(3, 5, 10)])
+    check("head-adjacent merges, overlapping one splits", len(g) == 2, str([(x.start, x.end) for x in g]))
+    check("head merge covers [0,20)", g[0].start == 0 and g[0].end == 20)
+
+    # Different locks are always separate (plan_groups partitions by lock).
+    from app.batcher import plan_groups
+
+    groups = plan_groups([_item(1, 0, 10, lock_id=1), _item(2, 10, 10, lock_id=2)])
+    check("adjacent writes under different locks do not coalesce", len(groups) == 2)
+
+
+def _counters(client) -> dict:
+    return client.get("/api/state").json()["batching"]["counters"]
+
+
+def suite_coalescing_in_process() -> None:
+    print("== Suite A3: coalescing behaviour over HTTP ==")
+    from app import batcher as bmod
+
+    # Widen the batching window for the deterministic concurrency tests:
+    # under the default 30 ms window, six threads serialising through the
+    # SQLite write txn naturally span multiple windows (the design intent);
+    # the wider window forces them into one batch so merging is observable.
+    writer = main.writer
+    saved_wait = writer._wait
+    writer._wait = 0.15
+
+    # Suite A ends inside a simulated restart grace period; entering the
+    # TestClient re-runs startup (held -> reclaimable), then settle every old
+    # lock so applications are open again.
+    with TestClient(app) as c:
+        for lk in c.get("/api/state").json()["locks"]:
+            if lk["status"] in ("reclaimable", "held"):
+                c.post(f"/api/locks/{lk['id']}/release",
+                       json={"station_id": lk["station_id"]})
+        st = c.get("/api/state").json()
+        check("A3: grace settled before batching tests", st["grace"]["active"] is False)
+        before = _counters(c)
+
+        # Station A owns [0, 512); station B owns [1024, 1280).
+        r = c.post("/api/locks", json={"station_id": "A", "start": 0, "length": 512})
+        check("A3: A acquires [0,512)", r.status_code == 201, r.text)
+        la = r.json()["id"]
+        r = c.post("/api/locks", json={"station_id": "B", "start": 1024, "length": 256})
+        check("A3: B acquires [1024,1280)", r.status_code == 201, r.text)
+        lb = r.json()["id"]
+
+        # --- 1) six tail-adjacent writes fired concurrently -> one batch -----
+        barrier = threading.Barrier(6)
+        results: list = []
+
+        def fire(i: int) -> None:
+            barrier.wait()
+            results.append(
+                c.post(
+                    "/api/write",
+                    json={"station_id": "A", "start": i * 16, "length": 16, "pattern": "A"},
+                )
+            )
+
+        threads = [threading.Thread(target=fire, args=(i,)) for i in range(6)]
+        t0 = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        waited_ms = (time.time() - t0) * 1000
+        check("all six adjacent writes succeed", all(r.status_code == 200 for r in results),
+              str([(r.status_code, r.text[:80]) for r in results]))
+        batch_ids = {r.json()["batch_id"] for r in results}
+        check("all six landed in one batch", len(batch_ids) == 1, str(batch_ids))
+        check("request waited about one widened window (<=400 ms)", waited_ms <= 400, f"{waited_ms:.0f} ms")
+        after = _counters(c)
+        check("six trial requests counted", after["trial_requests"] - before["trial_requests"] == 6)
+        check("ONE physical file write for six requests",
+              after["file_writes"] - before["file_writes"] == 1,
+              f"delta={after['file_writes'] - before['file_writes']}")
+        check("six requests flagged as coalesced",
+              after["coalesced_requests"] - before["coalesced_requests"] == 6)
+        check("five file writes saved",
+              after["saved_file_writes"] - before["saved_file_writes"] == 5)
+        with open(SAMPLE_FILE, "rb") as fh:
+            check("merged bytes landed contiguously", fh.read(96) == b"A" * 96)
+        before = after
+
+        # --- 2) overlapping writes: separate physical writes, order kept ------
+        barrier = threading.Barrier(2)
+        ov: list = []
+
+        def fire_ov(start: int, pattern: str) -> None:
+            barrier.wait()
+            ov.append(
+                c.post(
+                    "/api/write",
+                    json={"station_id": "A", "start": start, "length": 32, "pattern": pattern},
+                )
+            )
+
+        t1 = threading.Thread(target=fire_ov, args=(0, "X"))
+        t2 = threading.Thread(target=fire_ov, args=(16, "Y"))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        check("both overlapping writes succeed", all(r.status_code == 200 for r in ov))
+        after = _counters(c)
+        check("overlapping writes cost two physical writes",
+              after["file_writes"] - before["file_writes"] == 2)
+        check("overlapping writes are not counted as coalesced",
+              after["coalesced_requests"] - before["coalesced_requests"] == 0)
+        with open(SAMPLE_FILE, "rb") as fh:
+            head = fh.read(48)
+        # X writes [0,32) first, Y writes [16,48) second (acceptance order):
+        # Y overwrites the overlap [16,32), so the result is X*16 + Y*32.
+        # If scheduling reverses the order, X wins the overlap instead.
+        order_xy = head[:16] == b"X" * 16 and head[16:] == b"Y" * 32
+        order_yx = head[:32] == b"X" * 32 and head[32:] == b"Y" * 16
+        check("overlap applied in a single acceptance order", order_xy or order_yx, repr(head))
+        before = after
+
+        # --- 3) gap between neighbours: no coalescing -------------------------
+        r1 = c.post("/api/write", json={"station_id": "A", "start": 100, "length": 10, "pattern": "G"})
+        r2 = c.post("/api/write", json={"station_id": "A", "start": 120, "length": 10, "pattern": "G"})
+        check("gapped writes succeed", r1.status_code == 200 and r2.status_code == 200)
+        after = _counters(c)
+        check("gapped writes cost two physical writes",
+              after["file_writes"] - before["file_writes"] == 2)
+        before = after
+
+        # --- 4) adjacent ranges under DIFFERENT locks do not merge ------------
+        barrier = threading.Barrier(2)
+        cross: list = []
+
+        def fire_cross(station, start):
+            barrier.wait()
+            cross.append(c.post("/api/write",
+                                json={"station_id": station, "start": start, "length": 16,
+                                      "pattern": station}))
+
+        t1 = threading.Thread(target=fire_cross, args=("A", 480))
+        t2 = threading.Thread(target=fire_cross, args=("B", 1024))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        after = _counters(c)
+        check("different-lock writes not coalesced",
+              after["file_writes"] - before["file_writes"] == 2,
+              f"delta={after['file_writes'] - before['file_writes']}")
+        before = after
+
+        # --- 5) 4 KiB cap ------------------------------------------------------
+        expect_error(
+            c.post("/api/write", json={"station_id": "A", "start": 0, "length": 4097}),
+            422, "trial write over 4 KiB refused",
+        )
+        expect_error(
+            c.post("/api/write", json={"station_id": "A", "start": 0, "length": 513}),
+            403, "uncovered write still refused under batching",
+        )
+        after = _counters(c)
+        check("refused writes did not add physical writes",
+              after["file_writes"] == before["file_writes"])
+        # The 422 over-limit request is rejected before queueing and is not a
+        # trial request; the 403 coverage failure is audited and counted.
+        check("only the coverage-refused write counts as a trial request",
+              after["trial_requests"] - before["trial_requests"] == 1)
+
+        # --- 6) lock released while the request waits: stale refusal ---------
+        # Pause the batcher thread so the request is queued, release the lock,
+        # then let the flush run.  Even if the same station re-locks the same
+        # range, the old request (bound to the old lock id) must be refused.
+        bmod.FAIL_WRITE_RANGES  # import touch
+        writer = main.writer
+        orig_flush = writer._flush_cb
+
+        hold = threading.Event()
+        release_hold = threading.Event()
+
+        def gated_flush(items, batch_id):
+            hold.set()
+            release_hold.wait(timeout=5)
+            return orig_flush(items, batch_id)
+
+        writer._flush_cb = gated_flush
+        try:
+            stale_resp: dict = {}
+
+            def stale_write():
+                stale_resp["r"] = c.post(
+                    "/api/write",
+                    json={"station_id": "A", "start": 64, "length": 16, "pattern": "Z"},
+                )
+
+            th = threading.Thread(target=stale_write)
+            th.start()
+            hold.wait(timeout=5)
+            rel = c.post(f"/api/locks/{la}/release", json={"station_id": "A"})
+            check("lock releasable while a write is batched", rel.status_code == 200, rel.text)
+            # Same station re-acquires the very same range with a NEW lock.
+            reacq = c.post("/api/locks", json={"station_id": "A", "start": 0, "length": 512})
+            check("station re-locks the same range with a new lock", reacq.status_code == 201, reacq.text)
+            la_new = reacq.json()["id"]
+            check("re-acquired lock is a different lock row", la_new != la)
+            release_hold.set()
+            th.join()
+            stale = stale_resp["r"]
+            expect_error(stale, 409, "stale request refused after lock release (409)")
+            check("stale refusal explains the re-lock is not enough",
+                  "released" in stale.json()["detail"])
+        finally:
+            writer._flush_cb = orig_flush
+            release_hold.set()
+
+        st = c.get("/api/state").json()
+        check("stale refusal counter incremented", st["batching"]["counters"]["stale_refusals"] >= 1)
+        rows = st["recent_write_attempts"]
+        stale_row = next(
+            r for r in rows if r["start"] == 64 and r["length"] == 16 and not r["success"]
+        )
+        check("stale request kept its own audit record", stale_row is not None and stale_row["batch_id"])
+        check("stale audit row is not bound to the new lock", stale_row["lock_id"] is None)
+
+        # A fresh write under the NEW lock works and gets its own record.
+        fresh = c.post("/api/write",
+                       json={"station_id": "A", "start": 64, "length": 16, "pattern": "N"})
+        check("new lock covers fresh writes normally", fresh.status_code == 200, fresh.text)
+        check("fresh write bound to the new lock", fresh.json()["lock_id"] == la_new)
+        with open(SAMPLE_FILE, "rb") as fh:
+            fh.seek(64)
+            check("refused stale write never touched the file", fh.read(16) != b"Z" * 16)
+
+        # --- 7) physical write failure: whole group errors, no success row ----
+        bmod.FAIL_WRITE_RANGES.append((300, 320))
+        try:
+            barrier = threading.Barrier(2)
+            failed: list = []
+
+            def fire_fail(start):
+                barrier.wait()
+                failed.append(c.post("/api/write",
+                                     json={"station_id": "A", "start": start, "length": 10,
+                                           "pattern": "F"}))
+
+            t1 = threading.Thread(target=fire_fail, args=(300,))
+            t2 = threading.Thread(target=fire_fail, args=(310,))
+            t1.start(); t2.start(); t1.join(); t2.join()
+            check("both members of the failed group error",
+                  all(r.status_code == 500 for r in failed), str([r.status_code for r in failed]))
+            st = c.get("/api/state").json()
+            recent = st["recent_write_attempts"]
+            fail_rows = [r for r in recent
+                         if r["start"] in (300, 310) and r["length"] == 10]
+            check("failed group left two audit rows", len(fail_rows) == 2)
+            check("no success record for the failed group",
+                  all(r["success"] == 0 for r in fail_rows))
+            check("failure reason names the coalesced write",
+                  all("coalesced file write failed" in (r["reason"] or "") for r in fail_rows))
+            check("write failure counter moved by two",
+                  st["batching"]["counters"]["write_failures"] >= 2)
+        finally:
+            bmod.FAIL_WRITE_RANGES.remove((300, 320))
+
+        with open(SAMPLE_FILE, "rb") as fh:
+            fh.seek(300)
+            check("failed bytes never landed", fh.read(20) != b"F" * 20)
+
+    writer._wait = saved_wait
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +624,8 @@ def suite_subprocess() -> None:
 
 if __name__ == "__main__":
     suite_in_process()
+    suite_grouping_algorithm()
+    suite_coalescing_in_process()
     suite_subprocess()
     print(f"\n{('ALL GREEN' if FAIL == 0 else 'FAILURES PRESENT')}: {PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
